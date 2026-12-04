@@ -170,6 +170,21 @@ function mergeHeaders(
 	return merged;
 }
 
+const REGISTRATION_REFRESH_TIMEOUT_MS = 10_000;
+
+function modelIdsByProvider(models: readonly Model<Api>[]): Map<string, Set<string>> {
+	const byProvider = new Map<string, Set<string>>();
+	for (const model of models) {
+		let ids = byProvider.get(model.provider);
+		if (!ids) {
+			ids = new Set();
+			byProvider.set(model.provider, ids);
+		}
+		ids.add(model.id);
+	}
+	return byProvider;
+}
+
 /** Configured pi-ai Models collection used by coding-agent and SDK consumers. */
 export class ModelRuntime implements Models {
 	private readonly models: MutableModels;
@@ -196,6 +211,15 @@ export class ModelRuntime implements Models {
 	private readonly providerAvailabilitySeq = new Map<string, number>();
 	private availabilityError: string | undefined;
 	private readonly credentialOperations = new Map<string, Promise<unknown>>();
+	private configRefreshSeq = 0;
+	private appliedConfigRefreshSeq = 0;
+	private registrationChangeSeq = 0;
+	private activeFullRefreshes = 0;
+	private registrationRefreshScheduled = false;
+	private inFlightRegistrationPass: AbortController | undefined;
+	private readonly activeScopedRefreshes = new Map<string, number>();
+	private readonly pendingRegistrationProviders = new Map<string, number>();
+	private readonly internalRegistrationSignals = new WeakSet<AbortSignal>();
 
 	private constructor(
 		credentials: RuntimeCredentials,
@@ -333,14 +357,21 @@ export class ModelRuntime implements Models {
 
 	private updateModelSnapshot(): void {
 		const all = [...this.models.getModels()];
+		const previousAll = modelIdsByProvider(this.snapshot.all);
+		const previouslyAvailable = modelIdsByProvider(this.snapshot.available);
 		this.snapshot = {
 			...this.snapshot,
 			all,
-			available: all.filter((model) => this.snapshot.configuredProviders.has(model.provider)),
+			available: all.filter((model) => {
+				if (!this.snapshot.configuredProviders.has(model.provider)) return false;
+				return previousAll.get(model.provider)?.has(model.id)
+					? (previouslyAvailable.get(model.provider)?.has(model.id) ?? false)
+					: true;
+			}),
 		};
 	}
 
-	private async runAvailabilityRefresh(seq: number, errorSeq: number, signal: AbortSignal): Promise<void> {
+	private async runAvailabilityRefresh(seq: number, errorSeq: number, signal: AbortSignal): Promise<boolean> {
 		const providers = this.models.getProviders();
 		const [available, checks, credentials] = await Promise.all([
 			this.models.getAvailable(undefined, { signal }),
@@ -354,7 +385,7 @@ export class ModelRuntime implements Models {
 			),
 			this.credentials.list({ signal }),
 		]);
-		if (seq !== this.availabilityRefreshSeq) return;
+		if (signal.aborted || seq !== this.availabilityRefreshSeq) return false;
 		const auth = new Map(checks);
 		const configuredProviders = new Set(
 			checks
@@ -369,9 +400,10 @@ export class ModelRuntime implements Models {
 			auth,
 		};
 		if (errorSeq === this.availabilityErrorSeq) this.availabilityError = undefined;
+		return true;
 	}
 
-	private queueAvailabilityRefresh(signal?: AbortSignal): Promise<void> {
+	private queueAvailabilityRefresh(signal?: AbortSignal): Promise<boolean> {
 		const seq = ++this.availabilityRefreshSeq;
 		for (const [providerId, providerSeq] of this.providerAvailabilitySeq) {
 			this.providerAvailabilitySeq.set(providerId, providerSeq + 1);
@@ -386,7 +418,7 @@ export class ModelRuntime implements Models {
 		});
 	}
 
-	private async refreshProviderAvailability(providerId: string, signal: AbortSignal): Promise<void> {
+	private async refreshProviderAvailability(providerId: string, signal: AbortSignal): Promise<boolean> {
 		// Invalidate any full availability pass that started before this credential change.
 		++this.availabilityRefreshSeq;
 		const providerSeq = (this.providerAvailabilitySeq.get(providerId) ?? 0) + 1;
@@ -399,7 +431,7 @@ export class ModelRuntime implements Models {
 				this.credentials.read(providerId, { signal }),
 			]);
 			signal.throwIfAborted();
-			if (this.providerAvailabilitySeq.get(providerId) !== providerSeq) return;
+			if (this.providerAvailabilitySeq.get(providerId) !== providerSeq) return false;
 			const configuredProviders = new Set(this.snapshot.configuredProviders);
 			const storedProviders = new Set(this.snapshot.storedProviders);
 			const authByProvider = new Map(this.snapshot.auth);
@@ -427,6 +459,7 @@ export class ModelRuntime implements Models {
 				auth: authByProvider,
 			};
 			if (errorSeq === this.availabilityErrorSeq) this.availabilityError = undefined;
+			return true;
 		} catch (error) {
 			if (
 				this.providerAvailabilitySeq.get(providerId) === providerSeq &&
@@ -888,46 +921,173 @@ export class ModelRuntime implements Models {
 	}
 
 	async refresh(options: ModelsRefreshOptions = {}): Promise<ModelsRefreshResult> {
-		this.config = await ModelConfig.load(this.modelsPath);
-		this.configureRadiusProviders();
-		if (options.providers) {
-			for (const providerId of new Set(options.providers)) this.recomposeProvider(providerId);
-			this.updateModelSnapshot();
-		} else {
-			this.rebuildProviders();
-		}
-		const refreshOptions = {
-			...options,
-			allowNetwork: options.allowNetwork ?? this.modelNetworkEnabled,
-		};
-		// Published pi-ai builds before ModelsStore returned void and accepted a provider ID.
-		// The fallback keeps source-mode CLI tests working without rebuilding workspace dependencies.
-		const result = ((await this.models.refresh(refreshOptions)) as ModelsRefreshResult | undefined) ?? {
-			aborted: refreshOptions.signal?.aborted ?? false,
-			errors: new Map(),
-		};
-		const errors = new Map(result.errors);
-		this.updateModelSnapshot();
-		if (options.providers) {
-			await Promise.all(
-				[...new Set(options.providers)].map(async (providerId) => {
-					try {
-						await this.refreshProviderAvailability(providerId, operationSignal(options.signal));
-					} catch (error) {
-						if (!options.signal?.aborted) {
-							errors.set(providerId, error instanceof Error ? error : new Error(String(error)));
-						}
-					}
-				}),
-			);
-		} else {
-			try {
-				await this.queueAvailabilityRefresh(options.signal);
-			} catch {
-				// Availability errors are recorded by the latest pass; refreshed models remain usable.
+		const isInternal = options.signal !== undefined && this.internalRegistrationSignals.has(options.signal);
+		const scopedProviders = options.providers ? [...new Set(options.providers)] : undefined;
+		const startChangeSeq = this.registrationChangeSeq;
+		let trackedFullRefresh = false;
+		let trackedScopedRefresh = false;
+
+		if (!isInternal && !options.signal?.aborted) {
+			if (scopedProviders) {
+				trackedScopedRefresh = true;
+				for (const providerId of scopedProviders) {
+					this.activeScopedRefreshes.set(providerId, (this.activeScopedRefreshes.get(providerId) ?? 0) + 1);
+				}
+			} else {
+				trackedFullRefresh = true;
+				this.activeFullRefreshes++;
+			}
+			if (!this.hasUncoveredPendingRegistration()) {
+				this.registrationRefreshScheduled = false;
+				this.inFlightRegistrationPass?.abort();
 			}
 		}
-		return { aborted: result.aborted || (options.signal?.aborted ?? false), errors };
+
+		try {
+			if (options.signal?.aborted) {
+				return { aborted: true, errors: new Map() };
+			}
+			const configSeq = ++this.configRefreshSeq;
+			const config = await ModelConfig.load(this.modelsPath);
+			if (options.signal?.aborted) {
+				return { aborted: true, errors: new Map() };
+			}
+			if (configSeq >= this.appliedConfigRefreshSeq) {
+				this.appliedConfigRefreshSeq = configSeq;
+				this.config = config;
+				this.configureRadiusProviders();
+			}
+			if (scopedProviders) {
+				for (const providerId of scopedProviders) this.recomposeProvider(providerId);
+				this.updateModelSnapshot();
+			} else {
+				this.rebuildProviders();
+			}
+			const refreshOptions = {
+				...options,
+				allowNetwork: options.allowNetwork ?? this.modelNetworkEnabled,
+			};
+			// Published pi-ai builds before ModelsStore returned void and accepted a provider ID.
+			// The fallback keeps source-mode CLI tests working without rebuilding workspace dependencies.
+			const result = ((await this.models.refresh(refreshOptions)) as ModelsRefreshResult | undefined) ?? {
+				aborted: refreshOptions.signal?.aborted ?? false,
+				errors: new Map(),
+			};
+			const errors = new Map(result.errors);
+			this.updateModelSnapshot();
+			if (result.aborted || options.signal?.aborted) {
+				return { aborted: true, errors };
+			}
+			if (scopedProviders) {
+				await Promise.all(
+					scopedProviders.map(async (providerId) => {
+						let published = false;
+						try {
+							published = await this.refreshProviderAvailability(providerId, operationSignal(options.signal));
+						} catch (error) {
+							if (!options.signal?.aborted) {
+								errors.set(providerId, error instanceof Error ? error : new Error(String(error)));
+								published = true;
+							}
+						}
+						if (published && !options.signal?.aborted) {
+							const seq = this.pendingRegistrationProviders.get(providerId);
+							if (seq !== undefined && seq <= startChangeSeq) {
+								this.pendingRegistrationProviders.delete(providerId);
+							}
+						}
+					}),
+				);
+			} else {
+				let published = false;
+				try {
+					published = await this.queueAvailabilityRefresh(options.signal);
+				} catch {
+					// Availability errors are recorded by the latest pass; refreshed models remain usable.
+					if (!options.signal?.aborted) published = true;
+				}
+				if (published && !options.signal?.aborted) {
+					for (const [providerId, seq] of this.pendingRegistrationProviders) {
+						if (seq <= startChangeSeq) this.pendingRegistrationProviders.delete(providerId);
+					}
+				}
+			}
+			return { aborted: options.signal?.aborted ?? false, errors };
+		} finally {
+			if (trackedFullRefresh) this.activeFullRefreshes--;
+			if (trackedScopedRefresh && scopedProviders) {
+				for (const providerId of scopedProviders) {
+					const remaining = (this.activeScopedRefreshes.get(providerId) ?? 1) - 1;
+					if (remaining > 0) this.activeScopedRefreshes.set(providerId, remaining);
+					else this.activeScopedRefreshes.delete(providerId);
+				}
+			}
+			if (!isInternal) this.scheduleRegistrationRefresh();
+		}
+	}
+
+	private hasUncoveredPendingRegistration(): boolean {
+		if (this.activeFullRefreshes > 0) return false;
+		for (const providerId of this.pendingRegistrationProviders.keys()) {
+			if (!this.activeScopedRefreshes.has(providerId)) return true;
+		}
+		return false;
+	}
+
+	private scheduleRegistrationRefresh(providerId?: string): void {
+		if (providerId !== undefined) {
+			this.pendingRegistrationProviders.set(providerId, ++this.registrationChangeSeq);
+		}
+		if (
+			this.registrationRefreshScheduled ||
+			this.inFlightRegistrationPass !== undefined ||
+			!this.hasUncoveredPendingRegistration()
+		) {
+			return;
+		}
+		this.registrationRefreshScheduled = true;
+		queueMicrotask(() => {
+			if (!this.registrationRefreshScheduled) return;
+			this.registrationRefreshScheduled = false;
+			if (this.inFlightRegistrationPass !== undefined || !this.hasUncoveredPendingRegistration()) return;
+			void this.runRegistrationRefreshLoop();
+		});
+	}
+
+	private async runRegistrationRefreshLoop(): Promise<void> {
+		try {
+			while (this.hasUncoveredPendingRegistration()) {
+				const startChangeSeq = this.registrationChangeSeq;
+				const controller = new AbortController();
+				this.internalRegistrationSignals.add(controller.signal);
+				this.inFlightRegistrationPass = controller;
+				let timedOut = false;
+				const timeout = setTimeout(() => {
+					timedOut = true;
+					controller.abort();
+				}, REGISTRATION_REFRESH_TIMEOUT_MS);
+				timeout.unref?.();
+				let failed = false;
+				try {
+					await raceWithAbortSignal(
+						this.refresh({ allowNetwork: false, signal: controller.signal }),
+						controller.signal,
+					);
+				} catch {
+					failed = !controller.signal.aborted;
+				} finally {
+					clearTimeout(timeout);
+					this.inFlightRegistrationPass = undefined;
+					if (timedOut || failed) {
+						for (const [providerId, seq] of this.pendingRegistrationProviders) {
+							if (seq <= startChangeSeq) this.pendingRegistrationProviders.delete(providerId);
+						}
+					}
+				}
+			}
+		} finally {
+			this.scheduleRegistrationRefresh();
+		}
 	}
 
 	registerNativeProvider(provider: Provider): void {
@@ -941,7 +1101,7 @@ export class ModelRuntime implements Models {
 			configuredRequestAuthStatus(this.config.getProvider(provider.id), undefined),
 			provider.auth.oauth && !provider.auth.apiKey ? "oauth" : "api_key",
 		);
-		void this.refresh({ allowNetwork: false });
+		this.scheduleRegistrationRefresh(provider.id);
 	}
 
 	/**
@@ -955,15 +1115,21 @@ export class ModelRuntime implements Models {
 		type: AuthType,
 	): void {
 		if (!this.snapshot.storedProviders.has(providerId) && !configuredStatus?.configured) return;
+		const wasConfigured = this.snapshot.configuredProviders.has(providerId);
 		const configuredProviders = new Set(this.snapshot.configuredProviders).add(providerId);
 		const auth = new Map(this.snapshot.auth);
 		// Never clobber a real check result.
 		if (!auth.get(providerId)) auth.set(providerId, { type, source: "configured provider" });
+		const previouslyAvailable = modelIdsByProvider(this.snapshot.available);
 		this.snapshot = {
 			...this.snapshot,
 			auth,
 			configuredProviders,
-			available: this.snapshot.all.filter((model) => configuredProviders.has(model.provider)),
+			available: this.snapshot.all.filter((model) => {
+				if (!configuredProviders.has(model.provider)) return false;
+				if (model.provider === providerId && !wasConfigured) return true;
+				return previouslyAvailable.get(model.provider)?.has(model.id) ?? false;
+			}),
 		};
 	}
 
@@ -987,7 +1153,7 @@ export class ModelRuntime implements Models {
 			configuredRequestAuthStatus(this.config.getProvider(providerId), effective),
 			effective.oauth && !effective.apiKey ? "oauth" : "api_key",
 		);
-		void this.refresh({ allowNetwork: false });
+		this.scheduleRegistrationRefresh(providerId);
 	}
 
 	unregisterProvider(providerId: string): void {
@@ -995,7 +1161,7 @@ export class ModelRuntime implements Models {
 		this.nativeExtensionProviders.delete(providerId);
 		this.recomposeProvider(providerId);
 		this.updateModelSnapshot();
-		void this.refresh({ allowNetwork: false });
+		this.scheduleRegistrationRefresh(providerId);
 	}
 
 	/**
@@ -1021,7 +1187,7 @@ export class ModelRuntime implements Models {
 			this.snapshot = { ...this.snapshot, auth, configuredProviders };
 		}
 		this.updateModelSnapshot();
-		void this.refresh({ allowNetwork: false });
+		this.scheduleRegistrationRefresh(providerId);
 	}
 
 	unregisterVirtualModel(providerId: string, id: string): void {
@@ -1030,7 +1196,7 @@ export class ModelRuntime implements Models {
 		if (models.size === 0) this.virtualModels.delete(providerId);
 		this.recomposeProvider(providerId);
 		this.updateModelSnapshot();
-		void this.refresh({ allowNetwork: false });
+		this.scheduleRegistrationRefresh(providerId);
 	}
 
 	/**
